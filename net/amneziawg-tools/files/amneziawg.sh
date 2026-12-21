@@ -10,6 +10,16 @@ if [ ! -x $AWG ]; then
 	exit 0
 fi
 
+# AmneziaWG options, as <awg config key>:<uci option without its awg_ prefix>
+AWG_INT="Jc:jc Jmin:jmin Jmax:jmax S1:s1 S2:s2 S3:s3 S4:s4"
+AWG_STR="H1:h1 H2:h2 H3:h3 H4:h4 I1:i1 I2:i2 I3:i3 I4:i4 I5:i5
+	HeaderProtectionKey:header_protection_key
+	ContentPaddingAddition:content_padding_addition
+	RekeyAfterTime:rekey_after_time RekeyTimeout:rekey_timeout
+	RejectAfterTime:reject_after_time KeepaliveTimeout:keepalive_timeout
+	MaxHandshakeAttempts:max_handshake_attempts"
+AWG_BOOL="RandomTrailers:random_trailers DisableCookies:disable_cookies"
+
 [ -n "$INCLUDE_ONLY" ] || {
 	. /lib/functions.sh
 	. ../netifd-proto.sh
@@ -27,34 +37,44 @@ proto_amneziawg_init_config() {
 	proto_config_add_string "addresses"
 
 	# AmneziaWG specific parameters
-	proto_config_add_int "awg_jc"
-	proto_config_add_int "awg_jmin"
-	proto_config_add_int "awg_jmax"
-	proto_config_add_int "awg_s1"
-	proto_config_add_int "awg_s2"
-	proto_config_add_int "awg_s3"
-	proto_config_add_int "awg_s4"
-	proto_config_add_string "awg_h1"
-	proto_config_add_string "awg_h2"
-	proto_config_add_string "awg_h3"
-	proto_config_add_string "awg_h4"
-	proto_config_add_string "awg_i1"
-	proto_config_add_string "awg_i2"
-	proto_config_add_string "awg_i3"
-	proto_config_add_string "awg_i4"
-	proto_config_add_string "awg_i5"
-	proto_config_add_string "awg_header_protection_key"
-	proto_config_add_string "awg_content_padding_addition"
-	proto_config_add_string "awg_rekey_after_time"
-	proto_config_add_string "awg_rekey_timeout"
-	proto_config_add_string "awg_reject_after_time"
-	proto_config_add_string "awg_keepalive_timeout"
-	proto_config_add_string "awg_max_handshake_attempts"
-	proto_config_add_boolean "awg_random_trailers"
-	proto_config_add_boolean "awg_disable_cookies"
+	local o
+	for o in $AWG_INT; do proto_config_add_int "awg_${o#*:}"; done
+	for o in $AWG_STR; do proto_config_add_string "awg_${o#*:}"; done
+	for o in $AWG_BOOL; do proto_config_add_boolean "awg_${o#*:}"; done
 
 	available=1
 	no_proto_task=1
+}
+
+awg_fail() {
+	logger -t "amneziawg" "error: ${config}: $*"
+	proto_setup_failed "${config}"
+	exit 1
+}
+
+# awg refuses the whole config for one bad value, so a peer value it would
+# refuse is logged and costs its own line (a bad public_key: its peer), not
+# the tunnel
+awg_warn() {
+	logger -t "amneziawg" "${config}, peer ${section}: omitting $*"
+}
+
+awg_is_key() {
+	case "$1" in *[!A-Za-z0-9+/=]*|*=?*) return 1 ;; esac
+	[ "${#1}" -eq 44 ] && [ "${1%=}" != "$1" ]
+}
+
+awg_is_port() {
+	case "$1" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+# an address literal goes to awg as it is, a name has to resolve
+awg_resolves() {
+	case "$1" in
+		*:*) ;;
+		*[!0-9.]*) nslookup "$1" 2>/dev/null | grep -q '^Name:' ;;
+	esac
 }
 
 ensure_key_is_generated() {
@@ -71,34 +91,9 @@ ensure_key_is_generated() {
 proto_amneziawg_setup() {
 	local config="$1"
 
-	local private_key listen_port mtu fwmark addresses ip6prefix nohostroute tunlink
+	local private_key listen_port mtu fwmark addresses ip6prefix nohostroute tunlink metric
 
-	# AmneziaWG specific parameters
-	local awg_jc
-	local awg_jmin
-	local awg_jmax
-	local awg_s1
-	local awg_s2
-	local awg_s3
-	local awg_s4
-	local awg_h1
-	local awg_h2
-	local awg_h3
-	local awg_h4
-	local awg_i1
-	local awg_i2
-	local awg_i3
-	local awg_i4
-	local awg_i5
-	local awg_header_protection_key
-	local awg_content_padding_addition
-	local awg_rekey_after_time
-	local awg_rekey_timeout
-	local awg_reject_after_time
-	local awg_keepalive_timeout
-	local awg_max_handshake_attempts
-	local awg_random_trailers
-	local awg_disable_cookies
+	local o v awg_jmin awg_jmax awg_header_protection_key
 
 	ensure_key_is_generated "${config}"
 
@@ -111,53 +106,19 @@ proto_amneziawg_setup() {
 	config_get ip6prefix "${config}" "ip6prefix"
 	config_get nohostroute "${config}" "nohostroute"
 	config_get tunlink "${config}" "tunlink"
+	config_get metric "${config}" "metric"
 
-	# AmneziaWG specific parameters
-	config_get awg_jc "${config}" "awg_jc"
 	config_get awg_jmin "${config}" "awg_jmin"
 	config_get awg_jmax "${config}" "awg_jmax"
-	config_get awg_s1 "${config}" "awg_s1"
-	config_get awg_s2 "${config}" "awg_s2"
-	config_get awg_s3 "${config}" "awg_s3"
-	config_get awg_s4 "${config}" "awg_s4"
-	config_get awg_h1 "${config}" "awg_h1"
-	config_get awg_h2 "${config}" "awg_h2"
-	config_get awg_h3 "${config}" "awg_h3"
-	config_get awg_h4 "${config}" "awg_h4"
-	config_get awg_i1 "${config}" "awg_i1"
-	config_get awg_i2 "${config}" "awg_i2"
-	config_get awg_i3 "${config}" "awg_i3"
-	config_get awg_i4 "${config}" "awg_i4"
-	config_get awg_i5 "${config}" "awg_i5"
 	config_get awg_header_protection_key "${config}" "awg_header_protection_key"
-	config_get awg_content_padding_addition "${config}" "awg_content_padding_addition"
-	config_get awg_rekey_after_time "${config}" "awg_rekey_after_time"
-	config_get awg_rekey_timeout "${config}" "awg_rekey_timeout"
-	config_get awg_reject_after_time "${config}" "awg_reject_after_time"
-	config_get awg_keepalive_timeout "${config}" "awg_keepalive_timeout"
-	config_get awg_max_handshake_attempts "${config}" "awg_max_handshake_attempts"
-	config_get_bool awg_random_trailers "${config}" "awg_random_trailers" ""
-	config_get_bool awg_disable_cookies "${config}" "awg_disable_cookies" ""
 
-	# AmneziaWG specific parameters
-	if [ -n "${awg_jmin}" ] && [ -n "${awg_jmax}" ] && [ "${awg_jmin}" -gt "${awg_jmax}" ]; then
-		logger -t "amneziawg" "error: awg_jmin (${awg_jmin}) must not be greater than awg_jmax (${awg_jmax})"
-		proto_setup_failed "${config}"
-		exit 1
-	fi
+	[ "${awg_jmin:-0}" -le "${awg_jmax:-65535}" ] || \
+		awg_fail "awg_jmin (${awg_jmin}) must not be greater than awg_jmax (${awg_jmax})"
 
-	local awg_padding awg_value
-	if [ -n "${awg_header_protection_key}" ]; then
-		for awg_padding in awg_s1 awg_s2 awg_s3 awg_s4; do
-			config_get awg_value "${config}" "${awg_padding}"
-
-			if [ -z "${awg_value}" ] || [ "${awg_value}" -lt 12 ]; then
-				logger -t "amneziawg" "error: ${awg_padding} must be at least 12 when awg_header_protection_key is set"
-				proto_setup_failed "${config}"
-				exit 1
-			fi
-		done
-	fi
+	[ -n "${awg_header_protection_key}" ] && for o in s1 s2 s3 s4; do
+		config_get v "${config}" "awg_$o"
+		[ "${v:-0}" -ge 12 ] || awg_fail "awg_$o must be at least 12 when awg_header_protection_key is set"
+	done
 
 	# Add the link only if it didn't already exist
 	ip -br link show "${config}" >/dev/null 2>&1 || ip link add dev "${config}" type amneziawg
@@ -167,37 +128,21 @@ proto_amneziawg_setup() {
 	proto_init_update "${config}" 1
 
 	# Build AmneziaWG configuration entirely in memory
-	local awg_config="[Interface]\n"
-	awg_config="${awg_config}PrivateKey=${private_key}\n"
-	[ -n "${listen_port}" ]	&& awg_config="${awg_config}ListenPort=${listen_port}\n"
-	[ -n "${fwmark}" ]		&& awg_config="${awg_config}FwMark=${fwmark}\n"
+	local nl=$'\n'
+	local awg_config="[Interface]${nl}"
+	awg_config="${awg_config}PrivateKey=${private_key}${nl}"
+	[ -n "${listen_port}" ]	&& awg_config="${awg_config}ListenPort=${listen_port}${nl}"
+	[ -n "${fwmark}" ]		&& awg_config="${awg_config}FwMark=${fwmark}${nl}"
 
 	# AmneziaWG specific parameters
-	[ -n "${awg_jc}" ]	&& awg_config="${awg_config}Jc=${awg_jc}\n"
-	[ -n "${awg_jmin}" ]	&& awg_config="${awg_config}Jmin=${awg_jmin}\n"
-	[ -n "${awg_jmax}" ]	&& awg_config="${awg_config}Jmax=${awg_jmax}\n"
-	[ -n "${awg_s1}" ]	&& awg_config="${awg_config}S1=${awg_s1}\n"
-	[ -n "${awg_s2}" ]	&& awg_config="${awg_config}S2=${awg_s2}\n"
-	[ -n "${awg_s3}" ]	&& awg_config="${awg_config}S3=${awg_s3}\n"
-	[ -n "${awg_s4}" ]	&& awg_config="${awg_config}S4=${awg_s4}\n"
-	[ -n "${awg_h1}" ]	&& awg_config="${awg_config}H1=${awg_h1}\n"
-	[ -n "${awg_h2}" ]	&& awg_config="${awg_config}H2=${awg_h2}\n"
-	[ -n "${awg_h3}" ]	&& awg_config="${awg_config}H3=${awg_h3}\n"
-	[ -n "${awg_h4}" ]	&& awg_config="${awg_config}H4=${awg_h4}\n"
-	[ -n "${awg_i1}" ]	&& awg_config="${awg_config}I1=${awg_i1}\n"
-	[ -n "${awg_i2}" ]	&& awg_config="${awg_config}I2=${awg_i2}\n"
-	[ -n "${awg_i3}" ]	&& awg_config="${awg_config}I3=${awg_i3}\n"
-	[ -n "${awg_i4}" ]	&& awg_config="${awg_config}I4=${awg_i4}\n"
-	[ -n "${awg_i5}" ]	&& awg_config="${awg_config}I5=${awg_i5}\n"
-	[ -n "${awg_header_protection_key}" ]	&& awg_config="${awg_config}HeaderProtectionKey=${awg_header_protection_key}\n"
-	[ -n "${awg_content_padding_addition}" ]	&& awg_config="${awg_config}ContentPaddingAddition=${awg_content_padding_addition}\n"
-	[ -n "${awg_rekey_after_time}" ]	&& awg_config="${awg_config}RekeyAfterTime=${awg_rekey_after_time}\n"
-	[ -n "${awg_rekey_timeout}" ]	&& awg_config="${awg_config}RekeyTimeout=${awg_rekey_timeout}\n"
-	[ -n "${awg_reject_after_time}" ]	&& awg_config="${awg_config}RejectAfterTime=${awg_reject_after_time}\n"
-	[ -n "${awg_keepalive_timeout}" ]	&& awg_config="${awg_config}KeepaliveTimeout=${awg_keepalive_timeout}\n"
-	[ -n "${awg_max_handshake_attempts}" ]	&& awg_config="${awg_config}MaxHandshakeAttempts=${awg_max_handshake_attempts}\n"
-	[ -n "${awg_random_trailers}" ]	&& awg_config="${awg_config}RandomTrailers=${awg_random_trailers}\n"
-	[ -n "${awg_disable_cookies}" ]	&& awg_config="${awg_config}DisableCookies=${awg_disable_cookies}\n"
+	for o in $AWG_INT $AWG_STR; do
+		config_get v "${config}" "awg_${o#*:}"
+		[ -n "${v}" ] && awg_config="${awg_config}${o%%:*}=${v}${nl}"
+	done
+	for o in $AWG_BOOL; do
+		config_get_bool v "${config}" "awg_${o#*:}" ""
+		[ -n "${v}" ] && awg_config="${awg_config}${o%%:*}=${v}${nl}"
+	done
 
 	# Collect peer configs into awg_config as well
 	local peer_config
@@ -215,26 +160,48 @@ proto_amneziawg_setup() {
 		config_get peer_a_ips "$section" "allowed_ips"
 		config_get peer_p_ka "$section" "persistent_keepalive"
 		config_get peer_psk "$section" "preshared_key"
+		config_get_bool peer_as "$section" "advanced_security" ""
 
 
-		[ "${peer_eph##*:}" != "$peer_eph" ] && peer_eph="[$peer_eph]"
-		peer_port=${peer_port:-51820}
+		awg_is_key "${peer_key}" || { awg_warn "the peer: public_key is not a key"; return; }
+		peer_block="${nl}[Peer]${nl}PublicKey=${peer_key}${nl}"
 
-		peer_block="\n[Peer]\n"
-		[ -n "${peer_key}" ]	&& peer_block="${peer_block}PublicKey=${peer_key}\n"
-		[ -n "${peer_psk}" ]	&& peer_block="${peer_block}PresharedKey=${peer_psk}\n"
-		[ -n "${peer_eph}" ]	&& peer_block="${peer_block}Endpoint=${peer_eph}${peer_port:+:$peer_port}\n"
-		[ -n "${peer_a_ips}" ]	&& peer_block="${peer_block}AllowedIPs=${peer_a_ips// /, }\n"
-		[ -n "${peer_p_ka}" ]	&& peer_block="${peer_block}PersistentKeepalive=${peer_p_ka}\n"
+		if [ -n "${peer_psk}" ]; then
+			awg_is_key "${peer_psk}" && peer_block="${peer_block}PresharedKey=${peer_psk}${nl}" || \
+				awg_warn "PresharedKey: the value is not a key"
+		fi
 
-		[ -n "$peer_key" ] && peer_config="$peer_config$peer_block\n"
+		if [ -n "${peer_eph}" ]; then
+			if ! awg_is_port "${peer_port}"; then
+				awg_warn "Endpoint: the port ${peer_port} of ${peer_eph} is not 1-65535"
+			elif ! awg_resolves "${peer_eph}"; then
+				awg_warn "Endpoint: the host ${peer_eph} does not resolve"
+			else
+				case "${peer_eph}" in \[*) ;; *:*) peer_eph="[${peer_eph}]" ;; esac
+				peer_block="${peer_block}Endpoint=${peer_eph}:${peer_port}${nl}"
+			fi
+		fi
+
+		[ -n "${peer_a_ips}" ] && peer_block="${peer_block}AllowedIPs=${peer_a_ips// /, }${nl}"
+
+		[ -n "${peer_as}" ] && peer_block="${peer_block}AdvancedSecurity=${peer_as}${nl}"
+
+		# awg takes seconds or a lo-hi range, and 0 for off
+		case "${peer_p_ka}" in
+			'') ;;
+			off) peer_block="${peer_block}PersistentKeepalive=0${nl}" ;;
+			*[!0-9-]*|-*|*-|*-*-*) awg_warn "PersistentKeepalive: ${peer_p_ka} is neither seconds, a range nor off" ;;
+			*) peer_block="${peer_block}PersistentKeepalive=${peer_p_ka}${nl}" ;;
+		esac
+
+		peer_config="${peer_config}${peer_block}"
 		if [ $route_allowed_ips -ne 0 ]; then
 			for allowed_ip in $peer_a_ips; do
 				case "${allowed_ip}" in
-					*:*/*) proto_add_ipv6_route "${allowed_ip%%/*}" "${allowed_ip##*/}" ;;
-					*.*/*) proto_add_ipv4_route "${allowed_ip%%/*}" "${allowed_ip##*/}" ;;
-					*:*) proto_add_ipv6_route "${allowed_ip%%/*}" "128" ;;
-					*.*) proto_add_ipv4_route "${allowed_ip%%/*}" "32" ;;
+					*:*/*) proto_add_ipv6_route "${allowed_ip%%/*}" "${allowed_ip##*/}" "" "${metric}" ;;
+					*.*/*) proto_add_ipv4_route "${allowed_ip%%/*}" "${allowed_ip##*/}" "" "" "${metric}" ;;
+					*:*) proto_add_ipv6_route "${allowed_ip%%/*}" "128" "" "${metric}" ;;
+					*.*) proto_add_ipv4_route "${allowed_ip%%/*}" "32" "" "" "${metric}" ;;
 				esac
 			done
 		fi
@@ -247,15 +214,10 @@ proto_amneziawg_setup() {
 	awg_config="${awg_config}${peer_config}"
 
 	# Apply configuration directly using awg syncconf via stdin
-	printf "%b" "$awg_config" | ${AWG} syncconf "${config}" /dev/stdin
-	local AWG_RETURN=$?
-
-	if [ ${AWG_RETURN} -ne 0 ]; then
-		echo "Could not sync AmneziaWG configuration"
+	printf '%s' "$awg_config" | ${AWG} syncconf "${config}" /dev/stdin || {
 		sleep 5
-		proto_setup_failed "${config}"
-		exit 1
-	fi
+		awg_fail "could not sync the AmneziaWG configuration"
+	}
 
 	# Assign addresses
 	for address in ${addresses}; do
